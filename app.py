@@ -67,13 +67,18 @@ def main():
 
     print("[DEBUG] Loaded labels:", keypoint_classifier_labels)
 
-    cap = cv.VideoCapture(args.device)
+    print(f"[DEBUG] Opening camera device {args.device}...")
+
+    cap = cv.VideoCapture(args.device, cv.CAP_DSHOW)
+
+    if not cap.isOpened():
+        print(f"[ERROR] Could not open camera device {args.device}")
+        return
+
     cap.set(cv.CAP_PROP_FRAME_WIDTH, args.width)
     cap.set(cv.CAP_PROP_FRAME_HEIGHT, args.height)
 
-    if not cap.isOpened():
-        print("[ERROR] Camera could not be opened.")
-        return
+    print("[DEBUG] Camera opened successfully")
 
     base_options = BaseOptions(model_asset_path="hand_landmarker.task")
     options = vision.HandLandmarkerOptions(
@@ -92,6 +97,7 @@ def main():
 
     mode = 0
     number = -1
+    selected_number = -1
 
     while True:
         fps = cvFpsCalc.get()
@@ -101,13 +107,19 @@ def main():
         if key != -1:
             print(f"[DEBUG] Key pressed: {key}")
 
-        if key == 27:  # ESC
+        if key == 27:
             print("[INFO] ESC pressed. Exiting.")
             break
 
-        number, mode = select_mode(key, mode)
+        new_number, mode = select_mode(key, mode)
+
+        if new_number != -1:
+            selected_number = new_number
+
+        number = selected_number
 
         ret, image = cap.read()
+
         if not ret:
             print("[ERROR] Failed to read from camera.")
             break
@@ -128,7 +140,6 @@ def main():
                 else:
                     point_history.append([0, 0])
 
-                # Only debug hand detection when logging mode is active
                 if mode == 1:
                     if number != -1:
                         print(f"[DEBUG] Hand detected while saving label #{number}")
@@ -142,14 +153,13 @@ def main():
                         point_history_list=list(point_history),
                     )
 
-                # Safe prediction
                 if MODEL_OK:
                     hand_sign_id = keypoint_classifier(pre_landmarks)
                 else:
                     hand_sign_id = -1
 
                 if MODEL_OK and 0 <= hand_sign_id < len(keypoint_classifier_labels):
-                    label = keypoint_classifier_labels[hand_sign_id]
+                    label = clean_label(keypoint_classifier_labels[hand_sign_id])
                 else:
                     label = "NO MODEL"
 
@@ -199,19 +209,23 @@ def select_mode(key, mode):
         number = key - 48
         print(f"[DEBUG] Selected label number: {number}")
 
-    if key == 110:  # n
+    if key == 110:
         mode = 0
         print("[DEBUG] Mode changed to NORMAL")
 
-    if key == 107:  # k
+    if key == 107:
         mode = 1
         print("[DEBUG] Mode changed to KEYPOINT LOGGING")
 
-    if key == 104:  # h
+    if key == 104:
         mode = 2
         print("[DEBUG] Mode changed to POINT HISTORY LOGGING")
 
     return number, mode
+
+
+def clean_label(label):
+    return str(label).replace("\ufeff", "").strip()
 
 
 def load_labels(path):
@@ -222,7 +236,11 @@ def load_labels(path):
         return []
 
     with open(label_path, encoding="utf-8-sig") as f:
-        labels = [row[0] for row in csv.reader(f) if len(row) > 0]
+        labels = [
+            clean_label(row[0])
+            for row in csv.reader(f)
+            if len(row) > 0 and clean_label(row[0])
+        ]
 
     return labels
 
@@ -256,7 +274,8 @@ def logging_csv(number, mode, landmark_list, point_history_list):
 
 
 def overlay_gesture_image(frame, label):
-    image_path = Path("gesture_images") / f"{label}.png"
+    clean_name = clean_label(label)
+    image_path = Path("gesture_images") / f"{clean_name}.png"
 
     if not image_path.exists():
         print(f"[WARNING] Gesture image not found: {image_path.resolve()}")
@@ -275,12 +294,10 @@ def overlay_gesture_image(frame, label):
     x_offset = frame.shape[1] - w - 20
     y_offset = 20
 
-    # Make sure image fits inside frame
     if y_offset + h > frame.shape[0] or x_offset + w > frame.shape[1]:
         print("[WARNING] Gesture image does not fit on frame.")
         return frame
 
-    # PNG with alpha channel
     if len(gesture_img.shape) == 3 and gesture_img.shape[2] == 4:
         alpha = gesture_img[:, :, 3] / 255.0
 
