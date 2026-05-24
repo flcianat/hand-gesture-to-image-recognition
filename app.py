@@ -6,7 +6,9 @@ import copy
 import argparse
 import itertools
 import os
-from collections import deque
+import platform
+import time
+from collections import deque, Counter
 from pathlib import Path
 
 import cv2 as cv
@@ -42,8 +44,16 @@ def get_args():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=540)
-    parser.add_argument("--min_detection_confidence", type=float, default=0.7)
-    parser.add_argument("--min_tracking_confidence", type=float, default=0.5)
+
+    parser.add_argument("--min_detection_confidence", type=float, default=0.85)
+    parser.add_argument("--min_presence_confidence", type=float, default=0.85)
+    parser.add_argument("--min_tracking_confidence", type=float, default=0.85)
+
+    parser.add_argument("--target_hand", type=str, default="Right")
+
+    # Lower = more responsive, higher = smoother but slower
+    parser.add_argument("--smooth_factor", type=float, default=0.45)
+
     return parser.parse_args()
 
 
@@ -67,9 +77,14 @@ def main():
 
     print("[DEBUG] Loaded labels:", keypoint_classifier_labels)
 
+    gesture_images = preload_gesture_images("gesture_images")
+
     print(f"[DEBUG] Opening camera device {args.device}...")
 
-    cap = cv.VideoCapture(args.device, cv.CAP_DSHOW)
+    if platform.system() == "Windows":
+        cap = cv.VideoCapture(args.device, cv.CAP_DSHOW)
+    else:
+        cap = cv.VideoCapture(args.device)
 
     if not cap.isOpened():
         print(f"[ERROR] Could not open camera device {args.device}")
@@ -77,14 +92,18 @@ def main():
 
     cap.set(cv.CAP_PROP_FRAME_WIDTH, args.width)
     cap.set(cv.CAP_PROP_FRAME_HEIGHT, args.height)
+    cap.set(cv.CAP_PROP_FPS, 30)
 
     print("[DEBUG] Camera opened successfully")
 
     base_options = BaseOptions(model_asset_path="hand_landmarker.task")
+
     options = vision.HandLandmarkerOptions(
         base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
         num_hands=1,
         min_hand_detection_confidence=args.min_detection_confidence,
+        min_hand_presence_confidence=args.min_presence_confidence,
         min_tracking_confidence=args.min_tracking_confidence,
     )
 
@@ -95,17 +114,19 @@ def main():
     history_length = 16
     point_history = deque(maxlen=history_length)
 
+    prediction_history = deque(maxlen=9)
+    smoothed_landmarks = None
+
     mode = 0
     number = -1
     selected_number = -1
+
+    start_time = time.time()
 
     while True:
         fps = cvFpsCalc.get()
 
         key = cv.waitKey(10)
-
-        if key != -1:
-            print(f"[DEBUG] Key pressed: {key}")
 
         if key == 27:
             print("[INFO] ESC pressed. Exiting.")
@@ -124,15 +145,53 @@ def main():
             print("[ERROR] Failed to read from camera.")
             break
 
+        # Camera is NOT flipped
         debug_image = copy.deepcopy(image)
 
         rgb_image = cv.cvtColor(image, cv.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
-        results = hands.detect(mp_image)
+
+        mp_image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=rgb_image
+        )
+
+        timestamp_ms = int((time.time() - start_time) * 1000)
+
+        try:
+            results = hands.detect_for_video(mp_image, timestamp_ms)
+        except Exception as e:
+            print("[ERROR] MediaPipe detection failed:", e)
+            continue
+
+        hand_detected = False
 
         if results.hand_landmarks:
-            for hand_landmarks in results.hand_landmarks:
-                landmark_list = calc_landmark_list(debug_image, hand_landmarks)
+            for index, hand_landmarks in enumerate(results.hand_landmarks):
+                handedness_label = get_handedness_label(results, index)
+
+                if not is_target_hand(handedness_label, args.target_hand):
+                    cv.putText(
+                        debug_image,
+                        f"Ignored {handedness_label} hand",
+                        (50, 50),
+                        cv.FONT_HERSHEY_SIMPLEX,
+                        1,
+                        (0, 0, 255),
+                        2,
+                    )
+                    continue
+
+                hand_detected = True
+
+                raw_landmark_list = calc_landmark_list(debug_image, hand_landmarks)
+
+                smoothed_landmarks = smooth_landmarks(
+                    raw_landmark_list,
+                    smoothed_landmarks,
+                    args.smooth_factor,
+                )
+
+                landmark_list = smoothed_landmarks
                 pre_landmarks = pre_process_landmark(landmark_list)
 
                 if len(landmark_list) > 8:
@@ -140,12 +199,7 @@ def main():
                 else:
                     point_history.append([0, 0])
 
-                if mode == 1:
-                    if number != -1:
-                        print(f"[DEBUG] Hand detected while saving label #{number}")
-                    else:
-                        print("[DEBUG] Hand detected in keypoint logging mode, but no label number pressed.")
-
+                if mode in [1, 2]:
                     logging_csv(
                         number=number,
                         mode=mode,
@@ -153,8 +207,10 @@ def main():
                         point_history_list=list(point_history),
                     )
 
-                if MODEL_OK:
-                    hand_sign_id = keypoint_classifier(pre_landmarks)
+                if MODEL_OK and len(pre_landmarks) == 42:
+                    raw_hand_sign_id = keypoint_classifier(pre_landmarks)
+                    prediction_history.append(raw_hand_sign_id)
+                    hand_sign_id = get_stable_prediction(prediction_history)
                 else:
                     hand_sign_id = -1
 
@@ -163,11 +219,12 @@ def main():
                 else:
                     label = "NO MODEL"
 
-                debug_image = draw_landmarks(debug_image, landmark_list)
+                # Thin, cleaner handmark style
+                debug_image = draw_landmarks_thin(debug_image, landmark_list)
 
                 cv.putText(
                     debug_image,
-                    label,
+                    f"{label} | {handedness_label}",
                     (50, 50),
                     cv.FONT_HERSHEY_SIMPLEX,
                     1,
@@ -175,24 +232,36 @@ def main():
                     2,
                 )
 
+                # KEEP gesture image display
                 if label != "NO MODEL":
-                    debug_image = overlay_gesture_image(debug_image, label)
+                    debug_image = overlay_gesture_image(
+                        debug_image,
+                        label,
+                        gesture_images
+                    )
 
-        else:
+        if not hand_detected:
             point_history.append([0, 0])
+            prediction_history.clear()
+            smoothed_landmarks = None
 
-            if mode == 1:
-                cv.putText(
-                    debug_image,
-                    "No hand detected",
-                    (50, 50),
-                    cv.FONT_HERSHEY_SIMPLEX,
-                    1,
-                    (0, 0, 255),
-                    2,
-                )
+            cv.putText(
+                debug_image,
+                "No target hand detected",
+                (50, 50),
+                cv.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 0, 255),
+                2,
+            )
 
-        debug_image = draw_info(debug_image, fps, mode, number)
+        debug_image = draw_info(
+            debug_image,
+            fps,
+            mode,
+            number,
+            args.target_hand
+        )
 
         cv.imshow("Hand Gesture Recognition", debug_image)
 
@@ -245,49 +314,110 @@ def load_labels(path):
     return labels
 
 
+def get_handedness_label(results, index):
+    try:
+        handedness = results.handedness[index][0]
+        return handedness.category_name
+    except Exception:
+        return "Unknown"
+
+
+def is_target_hand(detected_hand, target_hand):
+    target_hand = target_hand.lower()
+
+    if target_hand == "any":
+        return True
+
+    return detected_hand.lower() == target_hand
+
+
+def smooth_landmarks(current_landmarks, previous_landmarks, smooth_factor=0.45):
+    if previous_landmarks is None:
+        return current_landmarks
+
+    if len(current_landmarks) != len(previous_landmarks):
+        return current_landmarks
+
+    smoothed = []
+
+    for current, previous in zip(current_landmarks, previous_landmarks):
+        x = int(previous[0] * smooth_factor + current[0] * (1 - smooth_factor))
+        y = int(previous[1] * smooth_factor + current[1] * (1 - smooth_factor))
+        smoothed.append([x, y])
+
+    return smoothed
+
+
+def get_stable_prediction(prediction_history):
+    if not prediction_history:
+        return -1
+
+    counter = Counter(prediction_history)
+    most_common_prediction, count = counter.most_common(1)[0]
+
+    if count < 4:
+        return prediction_history[-1]
+
+    return most_common_prediction
+
+
 def logging_csv(number, mode, landmark_list, point_history_list):
-    if mode == 1 and (0 <= number <= 9):
+    if not (0 <= number <= 9):
+        return
+
+    if mode == 1:
         csv_path = Path("model/keypoint_classifier/keypoint.csv")
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-
-        print(f"[LOG] Saving keypoint label #{number}")
-        print(f"[LOG] Landmark length: {len(landmark_list)}")
-        print(f"[LOG] Saved to: {csv_path.resolve()}")
 
         with open(csv_path, "a", newline="") as f:
             writer = csv.writer(f)
             writer.writerow([number, *landmark_list])
 
-    if mode == 2 and (0 <= number <= 9):
+        print(f"[LOG] Saved keypoint label #{number}")
+
+    elif mode == 2:
         csv_path = Path("model/point_history_classifier/point_history.csv")
         csv_path.parent.mkdir(parents=True, exist_ok=True)
 
         flatten_point_history = list(itertools.chain.from_iterable(point_history_list))
 
-        print(f"[LOG] Saving point history label #{number}")
-        print(f"[LOG] Point history length: {len(flatten_point_history)}")
-        print(f"[LOG] Saved to: {csv_path.resolve()}")
-
         with open(csv_path, "a", newline="") as f:
             writer = csv.writer(f)
             writer.writerow([number, *flatten_point_history])
 
+        print(f"[LOG] Saved point history label #{number}")
 
-def overlay_gesture_image(frame, label):
+
+def preload_gesture_images(folder_path):
+    gesture_images = {}
+    folder = Path(folder_path)
+
+    if not folder.exists():
+        print(f"[WARNING] Gesture image folder not found: {folder.resolve()}")
+        return gesture_images
+
+    for image_path in folder.glob("*.png"):
+        image = cv.imread(str(image_path), cv.IMREAD_UNCHANGED)
+
+        if image is None:
+            print(f"[WARNING] Could not read gesture image: {image_path.resolve()}")
+            continue
+
+        label_name = clean_label(image_path.stem)
+        gesture_images[label_name] = cv.resize(image, (150, 150))
+
+    print(f"[INFO] Loaded gesture images: {list(gesture_images.keys())}")
+
+    return gesture_images
+
+
+def overlay_gesture_image(frame, label, gesture_images):
     clean_name = clean_label(label)
-    image_path = Path("gesture_images") / f"{clean_name}.png"
 
-    if not image_path.exists():
-        print(f"[WARNING] Gesture image not found: {image_path.resolve()}")
+    if clean_name not in gesture_images:
         return frame
 
-    gesture_img = cv.imread(str(image_path), cv.IMREAD_UNCHANGED)
-
-    if gesture_img is None:
-        print(f"[WARNING] Could not read gesture image: {image_path.resolve()}")
-        return frame
-
-    gesture_img = cv.resize(gesture_img, (150, 150))
+    gesture_img = gesture_images[clean_name]
 
     h, w = gesture_img.shape[:2]
 
@@ -295,7 +425,6 @@ def overlay_gesture_image(frame, label):
     y_offset = 20
 
     if y_offset + h > frame.shape[0] or x_offset + w > frame.shape[1]:
-        print("[WARNING] Gesture image does not fit on frame.")
         return frame
 
     if len(gesture_img.shape) == 3 and gesture_img.shape[2] == 4:
@@ -318,8 +447,8 @@ def calc_landmark_list(image, landmarks):
     landmark_point = []
 
     for landmark in landmarks:
-        landmark_x = min(int(landmark.x * image_width), image_width - 1)
-        landmark_y = min(int(landmark.y * image_height), image_height - 1)
+        landmark_x = min(max(int(landmark.x * image_width), 0), image_width - 1)
+        landmark_y = min(max(int(landmark.y * image_height), 0), image_height - 1)
 
         landmark_point.append([landmark_x, landmark_y])
 
@@ -328,6 +457,9 @@ def calc_landmark_list(image, landmarks):
 
 def pre_process_landmark(landmark_list):
     temp_landmark_list = copy.deepcopy(landmark_list)
+
+    if len(temp_landmark_list) == 0:
+        return []
 
     base_x, base_y = temp_landmark_list[0]
 
@@ -347,16 +479,21 @@ def pre_process_landmark(landmark_list):
     return temp_landmark_list
 
 
-def draw_landmarks(image, landmark_point):
+def draw_landmarks_thin(image, landmark_point):
+    if len(landmark_point) == 0:
+        return image
+
     connections = [
-        (2, 3), (3, 4),
-        (5, 6), (6, 7), (7, 8),
-        (9, 10), (10, 11), (11, 12),
-        (13, 14), (14, 15), (15, 16),
-        (17, 18), (18, 19), (19, 20),
-        (0, 1), (1, 2), (2, 5), (5, 9),
-        (9, 13), (13, 17), (17, 0)
+        (0, 1), (1, 2), (2, 3), (3, 4),
+        (0, 5), (5, 6), (6, 7), (7, 8),
+        (0, 9), (9, 10), (10, 11), (11, 12),
+        (0, 13), (13, 14), (14, 15), (15, 16),
+        (0, 17), (17, 18), (18, 19), (19, 20),
+        (5, 9), (9, 13), (13, 17),
     ]
+
+    fingertip_ids = [4, 8, 12, 16, 20]
+    palm_ids = [0, 1, 2, 5, 9, 13, 17]
 
     for start, end in connections:
         if start < len(landmark_point) and end < len(landmark_point):
@@ -364,27 +501,32 @@ def draw_landmarks(image, landmark_point):
                 image,
                 tuple(landmark_point[start]),
                 tuple(landmark_point[end]),
-                (255, 255, 255),
-                2,
-            )
-            cv.line(
-                image,
-                tuple(landmark_point[start]),
-                tuple(landmark_point[end]),
-                (0, 0, 0),
+                (0, 255, 0),
                 1,
+                cv.LINE_AA,
             )
 
     for index, (x, y) in enumerate(landmark_point):
-        radius = 8 if index in [4, 8, 12, 16, 20] else 5
+        if index in fingertip_ids:
+            radius = 3
+        elif index in palm_ids:
+            radius = 2
+        else:
+            radius = 2
 
-        cv.circle(image, (x, y), radius, (255, 255, 255), -1)
-        cv.circle(image, (x, y), radius, (0, 0, 0), 1)
+        cv.circle(
+            image,
+            (x, y),
+            radius,
+            (0, 255, 0),
+            -1,
+            cv.LINE_AA,
+        )
 
     return image
 
 
-def draw_info(image, fps, mode, number):
+def draw_info(image, fps, mode, number, target_hand):
     cv.putText(
         image,
         f"FPS:{fps}",
@@ -412,11 +554,21 @@ def draw_info(image, fps, mode, number):
         2,
     )
 
+    cv.putText(
+        image,
+        f"TARGET HAND: {target_hand}",
+        (10, 100),
+        cv.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 255, 255),
+        2,
+    )
+
     if 0 <= number <= 9:
         cv.putText(
             image,
             f"NUM:{number}",
-            (10, 100),
+            (10, 130),
             cv.FONT_HERSHEY_SIMPLEX,
             0.7,
             (255, 255, 0),
@@ -425,7 +577,7 @@ def draw_info(image, fps, mode, number):
 
     cv.putText(
         image,
-        "Press k = keypoint mode | 0-9 = save label | n = normal | ESC = exit",
+        "k = keypoint | h = point history | 0-9 = label | n = normal | ESC = exit",
         (10, image.shape[0] - 20),
         cv.FONT_HERSHEY_SIMPLEX,
         0.6,
